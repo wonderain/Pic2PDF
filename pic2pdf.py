@@ -1,3 +1,4 @@
+import traceback
 from tkinter import *
 import win32api,win32con
 from threading import Thread
@@ -540,16 +541,16 @@ class Gui():
                         path, pdfname = li[0], li[1]
                         s.updatebar1(bar1wholenum, bar1nownum,pdfname)
                         result = s.dirpictopdf(path, pdfname)
-                        if result == 3:
-                            break
                         bar1nownum+=1
                         s.updatebar1(bar1wholenum, bar1nownum,pdfname)
+                        if result == 3:
+                            continue
                     if serious and len(serious)!=0:   #若系列字典长度为０，则代表无需进行转换了
                         for sename,li in serious.items():   #　ｓｅｎａｍｅ指的是系列名，即最后做成的ＰＤＦ名称，li表示系列包含的路径列表
                             s.updatebar1(bar1wholenum, bar1nownum, sename+' [0/%d]'%len(li))
                             result = s.dirpictopdf(li, sename)
                             if result == 3:
-                                break
+                                continue
                             #　ｂａｒ１的更新放在dirpictupdf中了
                 else:
                     s.pnlog('没有需要转化的文件夹\n')
@@ -631,7 +632,8 @@ class Gui():
             newramsize=os.path.getsize(newpath)
             tempimg.close()
         except:
-            newramsize=False
+            s.pnlog(traceback.format_exc()+'\n')
+            newramsize=None
         return newramsize
     # 压缩图片,其中imgname参数带有文件后缀,保存为一个新文件,返回保存的图片的新地址
     def contractimg(s,path, imgname):
@@ -652,11 +654,12 @@ class Gui():
             quality=90
             newramsize=ramsize
             newpath = 'tempfiles/' + imgname[:imgname.rfind('.')] + 'resize.jpg'
-            while newramsize>minramsize:
+            while newramsize > minramsize:
                 newramsize = s.resave(img, path, newpath, quality)
-                if not newramsize:
+                if newramsize is None:
+                    print(quality, ramsize, newramsize)
                     s.pnlog('%s转化失败，跳过该本\n'%(path + '/' + imgname))
-                    return newpath, ramsize, newramsize
+                    return newpath, ramsize, None
                 #print(quality,ramsize, newramsize)
                 if quality-step<30:
                     break
@@ -675,7 +678,7 @@ class Gui():
         percent=process/whole
         showwidth=int(int(s.bar1['width'])*percent)
         s.bar1label['text']='总进度：%s'%title
-        s.bar1perlab['text']='%d%%'%int(percent*100)
+        s.bar1perlab['text']='%.2f%%'%(percent*100)
         s.bar1.coords(s.fillline1, (0, 0, showwidth, 50))
         s.root.update()
     def updatebar2(s,whole,process,title):
@@ -686,7 +689,7 @@ class Gui():
         percent=process/whole
         showwidth=int(int(s.bar2['width'])*percent)
         s.bar2label['text'] = '分进度：%s' % title
-        s.bar2perlab['text']='%d%%'%int(percent*100)
+        s.bar2perlab['text']='%.2f%%'%(percent*100)
         s.bar2.coords(s.fillline2, (0, 0, showwidth, 50))
         s.root.update()
         global hangflag
@@ -735,9 +738,9 @@ class Gui():
             s.updatebar2(len(piclist), num, pic)
             # 缩放为新图片
             picpath, ramsize, newramsize = s.contractimg(dirpath, pic)
-            if not newramsize:
+            if newramsize is None:
                 os.remove(picpath)
-                return 0,0,pdf,False
+                return 0,0,pdf,None
             ramsizesum += ramsize
             newramsizesum += newramsize
             # 打开图片
@@ -790,12 +793,12 @@ class Gui():
                 s.pnlog('排序演示' + str(piclist[:max(int(len(piclist) / 10), 15)]) + '……\n')
                 s.pnlog('彩色页： ')
                 ramsizesum, newramsizesum, pdf,piccount = s.piclisttopdf(dir, piclist, ramsizesum, newramsizesum, pdf)
-                if not piccount:    #暂时就用错误3来表示
-                    return 3
                 global bar1nownum
                 global bar1wholenum
                 bar1nownum += 1
-                s.updatebar1(bar1wholenum, bar1nownum, pdfname+' [%d/%d]'%(senum+1,len(dirpath)))
+                s.updatebar1(bar1wholenum, bar1nownum, pdfname + ' [%d/%d]' % (senum + 1, len(dirpath)))
+                if not piccount:    #无图片或者转换失败时，跳过这一本
+                    return 3
                 if wfcount != piccount:
                     s.warnlogtext += '值:1  目标:%s %s\n' % (pdfname, dirpath)
                 s.pnlog('\n文件夹内总图片数：%d \n' % wfcount)
@@ -814,8 +817,8 @@ class Gui():
             s.pnlog('排序演示' + str(piclist[:max(int(len(piclist) / 10), 15)]) + '……\n')
             s.pnlog('彩色页： ')
             ramsizesum, newramsizesum, pdf,piccount=s.piclisttopdf( dirpath,piclist,ramsizesum,newramsizesum,pdf)
-            if not piccount:    #暂时就用错误3来表示
-                    return 3
+            if not piccount:
+                return 3
             if wfcount != piccount:
                 s.warnlogtext += '值:1  目标:%s %s\n'%(pdfname,dirpath)
             s.pnlog('\n文件夹内总图片数：%d \n' %wfcount)
