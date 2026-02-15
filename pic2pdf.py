@@ -467,7 +467,7 @@ class ImageToPdfApp:
         if len(path_list) > 1:
             # 系列模式：多个文件夹
             for idx, folder in enumerate(path_list):
-                image_files = self._get_image_files(folder)
+                image_files = get_image_files(folder)
                 if not image_files:
                     continue
                 self.log(f"排序演示 {image_files[:max(len(image_files)//10, 15)]}……\n")
@@ -484,7 +484,7 @@ class ImageToPdfApp:
         else:
             # 单文件夹模式
             folder = path_list[0]
-            image_files = self._get_image_files(folder)
+            image_files = get_image_files(folder)
             if not image_files:
                 return 3
             self.log(f"排序演示 {image_files[:max(len(image_files)//10, 15)]}……\n")
@@ -504,11 +504,6 @@ class ImageToPdfApp:
         self.log(f"历时{elapsed}秒\n\n")
         return 0
 
-    def _get_image_files(self, folder):
-        """获取文件夹内所有图片文件，并自然排序"""
-        files = os.listdir(folder)
-        images = [f for f in files if is_image_file(os.path.join(folder, f))]
-        return natural_sort(images)
 
     def _insert_images_to_pdf(self, folder, image_list, old_size_sum, new_size_sum, pdf_doc):
         """
