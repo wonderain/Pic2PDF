@@ -1,848 +1,700 @@
-import traceback
-from tkinter import *
-import win32api,win32con
-from threading import Thread
-import os
+from tkinter import Tk,Frame,Label,Spinbox,Checkbutton,Button,Entry,Canvas,Text,\
+    DISABLED,IntVar,StringVar,END,NORMAL
+from common import *
 import fitz
 from PIL import Image
-from PIL import ImageFile
-# 设置可以读写被压缩的图片
-#ImageFile.LOAD_TRUNCATED_IMAGES = True
-from filetype import guess
-import random
-import time
-import re
 import configparser
-from Cn2n import cn2n,isallupnum
-from natsort import ns, natsorted
-import tempfile
-from io import BytesIO
-import shutil
-# 初始化
-initminpicnum=5
-initsavepath='pdf'
-initminramsize=512*1024
-initcolorimgquality=90
-initre='\[\S+\] \S+'
-#　写入初始设置
-def writeinformation(f):
-    f.write('#本文件为配置文件\n#minpicnum为设置文件夹内图片的最少数目的判定\n#savepath为设置PDF保存的路径')
-    f.write('\n#minramsize为设置单图片压缩到的最小体积，单位b\n#colorimgquality为设置彩色图片的最低压缩质量(上限99，ciq=10大约会压缩到原来的1/5)')
-    f.write('\n#re为设置自动匹配的文件夹名称格式，若符合re则选为生成的PDF名称\n#showsettings为是否在打开软件时候出现设置画面，Y/N分别为开启/关闭，默认开启')
-    f.write('\n#以下为程序说明：\n#1、本程序会自动检索输入的目录文件夹内的所有子文件夹，并将内置图片大于minpicnum的文件夹内所有图片制作成PDF')
-    f.write('\n#2、在制作PDF前需要手动整理好图片的顺序，WINDOWS系统最好全选所有图片并对第一张图片重命名为“1”')
-    f.write('\n#pdf的名称判定方法：\n#找到符合re值的文件夹A，在此文件夹下级目录找到的、制作的PDF将被命名为A；\n#否则取上级目录文件夹名为PDF名称')
-def writeinitsettings():
-    cf = configparser.ConfigParser()
-    cf["settings"] = {'minpicnum': initminpicnum, 'savepath': initsavepath, 'minramsize': initminramsize,
-                      'colorimgquality': initcolorimgquality, 're': initre, 'showsettings': 'Y'}
-    with open("config.ini", 'w') as f:
-        cf.write(f)
-        writeinformation(f)
+import re,time,os,traceback
 
-if not os.path.exists("config.ini"):
-    writeinitsettings()
-if not os.path.exists('log'):
-    os.mkdir('log')
-cf=configparser.ConfigParser()
-cf.read("config.ini")
-global minpicnum #文件夹内包含的最低图片数量
-minpicnum=int(cf.get("settings","minpicnum"))
-global savepath #设置pdf保存地址
-savepath=cf.get("settings","savepath")
-global stopflag # 用于防止程序终止后仍访问TCL的报错，但是并没有用
-stopflag=False
-global minramsize
-minramsize=int(cf.get("settings","minramsize"))
-global colorimgquality
-colorimgquality=int(cf.get("settings","colorimgquality"))
-global match
-match=cf.get("settings","re")
-global showsettings
-try:
-    showsettings=cf.get("settings","showsettings")
-except:
-    cf.set("settings","showsettings","Y")
-    with open("config.ini", "w") as f:
-        cf.write(f)
-        writeinformation(f)
-    showsettings = 'Y'
-global processpic #当前所在操作的图片名
-processpic=False
-global pdf
-pdf=False
-if not os.path.exists(savepath):
-    os.mkdir(savepath)
-# 悬停标志，每次分进度更新后检测
-global hangflag
-hangflag=False
-# 停止标志写在gui函数内
-# 时间暂托，用于记录悬停的时长，悬停后为它增加，使用后重置为0
-global hangtime
-hangtime=0
-# 输入窗口大小，返回窗口在屏幕正中间的坐标
-def beinmid(gui, w, h):
-    winw = win32api.GetSystemMetrics(win32con.SM_CXSCREEN)
-    winh = win32api.GetSystemMetrics(win32con.SM_CYSCREEN)
-    return str(w) + "x" + str(h) + "+" + str(int((winw - w) / 2)) + "+" + str(int((winh - h) / 2))
 
-#中介函数，*K调用的是位置实参，使用函数时各参数位置需要一一对应，而**K则是关键实参，输入函数时需要输入字典形式，无需与位置对应
-def adaptor(fun,*k):
-    return lambda event, fun=fun, k=k: fun(event, *k)
+# ------------------------------ 配置管理 ------------------------------
+class Config:
+    """管理应用程序配置，从 config.ini 读取或写入"""
+    DEFAULT_MIN_PIC_NUM = 5
+    DEFAULT_SAVE_PATH = 'pdf'
+    DEFAULT_MIN_RAM_SIZE = 512 * 1024
+    DEFAULT_COLOR_IMG_QUALITY = 90
+    DEFAULT_RE_PATTERN = r'\[\S+\] \S+'
+    DEFAULT_SHOW_SETTINGS = 'Y'
+    CONFIG_FILE = "config.ini"
 
-#将函数打包进线程，解决等待requests的时间过长tk卡住的问题
-def threadit(func, *args):
-    # 创建
-    t = Thread(target=func, args=args)
-    t.setDaemon(True)
-    # 启动
-    t.start()
+    def __init__(self):
+        self.min_pic_num = self.DEFAULT_MIN_PIC_NUM
+        self.save_path = self.DEFAULT_SAVE_PATH
+        self.min_ram_size = self.DEFAULT_MIN_RAM_SIZE
+        self.color_img_quality = self.DEFAULT_COLOR_IMG_QUALITY
+        self.re_pattern = self.DEFAULT_RE_PATTERN
+        self.show_settings = self.DEFAULT_SHOW_SETTINGS
+        self.load()
 
-# 判断是否为有色图像(标准:RGB模式下R=G=B则为灰度图片),若发生错误则直接默认为非有色图
-def is_color_image(im):
-    try:
-        pix=im.convert('RGB')
-    except:
-        return False
-    width=im.size[0]
-    height=im.size[1]
-    is_color=False
-    dwidth=int(width/200)-1
-    dheight=int(height/200)-1
-    for time in range(5):
-        # 选取的矩阵位置
-        xw= random.randint(30,70)
-        yh= random.randint(30,70)
-        # 起始矩阵点位
-        sx=(xw-1)*dwidth
-        sy=(yh-1)*dheight
-        for x in range(sx,sx+5):
-            for y in range(sy,sy+5):
-                r,g,b=pix.getpixel((x,y))
-                r=int(r)
-                g=int(g)
-                b=int(b)
-                if max(r,g,b)-min(r,g,b)<15:
-                    pass
-                else:
-                    is_color=True
-                    return is_color
-    return is_color
-
-# 自然排序
-def order(flist):
-   return natsorted(flist,alg=ns.PATH)#要加alg=ns.PATH参数才和windows系统名称排序一致
-
-# 根据路径返回最末尾的文件夹名称
-def getdirname(path):
-    # 最末尾地址分割号引索,同时检索'/'和'\\'，选取更大的一个
-    index1=path.rfind('/')
-    index2=path.rfind('\\')
-    if index1>index2:
-        index=index1
-    else:
-        index=index2
-    pdfname=path[index+1:]
-    return pdfname
-
-# 判断是否为图片格式
-def isimage(path):
-    # 报错则肯定不是
-    try:
-        if 'image' not in guess(path).mime :
-            #print('\t'+pic+'不是图片')
-            return False
-    except:
-        return False
-    return True
-
-# 历遍函数
-def throughall(path,pdfname):
-    global minpicnum
-    global dir_name
-    # 检测目录名有[]的固定格式则选用其为pdfname,历遍中只选用第一个遇到的固定格式
-    if not pdfname:
-        dirname=getdirname(path)
-        global match
-        if re.search(match,dirname):
-            pdfname=dirname
-
-    # 下级目录列表
-    nextpathlist=os.listdir(path)
-    for nextpath in nextpathlist:
-        if os.path.isdir(path+'/'+nextpath):
-            throughall(path+'/'+nextpath,pdfname)
-    # 判断文件夹内有多少文件，判断图片数量
-    if len(nextpathlist)>=minpicnum:
-        piccount=0
-        for nextpath in nextpathlist:
-            # 判断是否为图片,是则给piccount+1
-            if isimage(path+'/'+nextpath):
-                piccount+=1
-            if piccount>=minpicnum:
-                break
-        # 若图片数量达标则记录在案
-        if piccount>=minpicnum:
-            if not pdfname: # 如果还是没取到名字，那就以上一级目录为名
-                pdfname=getdirname(path)
-            dir_name.append([path,pdfname])
-
-# 从右侧开始寻找数字，返回除去数字的字符串和数字
-def rnum(s):
-    for i in range(len(s)):
-        if not 48<=ord(s[-1 - i])<=57 or isallupnum(s[-1 - i]):  #　不是数字则停止搜索　，不使用str.isnum是因为＇²＇也算一个数字，但是无法int化
-            if i != 0:
-                return s[:-1 - i+1], cn2n(s[-1 - i+1:])
-            else:
-                break
-    return False
-# 查找有无第一种系列名称构成，result 返回为系列名和编号
-def ifserious(s):
-    r = re.search('(第(\d+|[1234567890ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ一二三四五六七八九十壹壱贰弐叁参參肆伍陆陸柒漆捌玖拾]+)[卷巻章])|(Vol.\d+)', s)
-    if r != None:
-        result = s[:r.span()[0]], cn2n(r.group().replace('第', '').replace('卷', '').replace('章', '').replace('巻', '').replace('Vol.',''))
-        #print(s,r.group().replace('第', '').replace('卷', '').replace('章', '').replace('巻', ''))
-    else:
-        r=re.search('[上中下][卷巻章]', s)
-        if r!=None:
-            szsdict={'上':1,'中':2,'下':3}
-            result= s[:r.span()[0]],szsdict[r.group().replace('卷', '').replace('章', '').replace('巻', '')]
+    def load(self):
+        """从配置文件加载设置，若文件不存在则创建默认配置"""
+        if not os.path.exists(self.CONFIG_FILE):
+            self._write_default_config()
         else:
-            r=re.search('([上中下]\s?)$',s)
-            if r!=None:
-                szsdict = {'上': 1, '中': 2, '下': 3}
-                for k,v,in szsdict.items():
-                    if k in r.group():
-                        num=v
-                        break
-                result = s[:r.span()[0]], v
-            else:
-                result = rnum(s)
-    return result
-# 　第二种判断依据：两个pdfname相同的情况【但是第二种情况应该先第一种情况进行运算】
-def samepdfname():
-    outdict={}
-    global dir_name
-    dncopy = dir_name[:]
-    tempdict = {}
-    # 第一步，先取出所有pdfname相同的项目，把它们的dirpath以list形式放到tempdict
-    for numi, i in enumerate(dncopy):
-        if i not in dir_name:
-            continue
-        pdfnamei = i[1]
-        for numj, j in enumerate(dncopy[numi + 1:]):
-            if j not in dir_name:
-                continue
-            pdfnamej = j[1]
-            if pdfnamei == pdfnamej:
-                # 　如果ｔｅｍｐｄｉｃｔ内没有该名称，则新建一个键，存入列表
-                if pdfnamej in tempdict:
-                    tempdict[pdfnamei].append(j[0])
-                    dir_name.remove(j)
-                else:
-                    tempdict[pdfnamei] = [i[0], j[0]]
-                    dir_name.remove(i)
-                    dir_name.remove(j)
-    if len(tempdict) == 0:
-        return outdict
-    # 第二步，排序，输出outdict
-    for pdfname, dirlist in tempdict.items():
-        orderlist=dirlist[:]
-        orderlist.sort()
-        templist=[]
-        for o in orderlist:
-            for dir in dirlist:
-                if o==dir:
-                    templist.append(dir)
-                    break
-        outdict[pdfname]=templist
-    return outdict
-#　第一种判定：在dir_name中找到符合系列名称的内容,输出的outdict结构：{系列名1:[一号文件夹，二号文件夹]}
-def findserious():
-    outdict=samepdfname()    #　先进行第二种判断
-    global dir_name
-    exlist=[] # 用于存放已经被排除的不符合系列名构成的内容
-    dncopy = dir_name[:]
-    for num, i in enumerate(dncopy):
-        if i not in dir_name or i in exlist:
-            continue
-        result=ifserious(i[1])
-        if not result:
-            exlist.append(i)
-            continue
-        else:
-            pdfname, order = result
-        ilist = [[i[0], order]]  # 每个i会自立一个列表，用于存放整个系列
-        for index, j in enumerate(dncopy[num + 1:]):
-            if j not in dir_name or j in exlist:
-                continue
-            result = ifserious(j[1])
-            if not result:
-                exlist.append(j)
-                continue
-            else:
-                # 判断两者提取出的名称是否相同
-                if result[0].replace(' ','') == pdfname.replace(' ',''):
-                    ilist.append([j[0], result[1]])
-                    dir_name.remove(j)
-        if len(ilist) == 1:
-            continue
-        else:  # 给ilist排序,顺便确认了ilist确实是一个系列，则删掉之前未删掉的东西
-            dir_name.remove(i)
-            templist = []
-            numlist = []
-            for i in ilist:
-                numlist.append(i[1])
-            numlist.sort()
-            for i in numlist:
-                for j in ilist:
-                    if i == j[1]:
-                        templist.append(j[0])
-                        break
-            outdict[pdfname] = templist
-    # 若没有系列则直接返回否，否则返回outlist
-    if len(outdict) == 0:
-        return False
-    else:
-        print(outdict)
-        print(dir_name)
-        return outdict
-
-
-class Gui():
-    # 打开设置页面
-    def setpage(s):
-        global minpicnum,savepath,minramsize,colorimgquality,showsettings
-        sp=Frame(s.root,height=200,width=500)
-        Label(sp, text='设置页面',fg='red').place(x=230, y=0)
-        Label(sp,text='最低图片数量').place(x=10,y=30)
-        mpn=IntVar()
-        mpnsb=Spinbox(sp,width=10,from_=0,to=1000,increment=1,textvariable=mpn)
-        mpnsb.place(x=100, y=30)
-        mpn.set(minpicnum)
-        Label(sp, text='pdf保存地址').place(x=10, y=70)
-        spentry=Entry(sp,width=50)
-        spentry.place(x=100, y=70)
-        spentry.insert(0,str(savepath))
-        Label(sp, text='KB').place(x=380, y=30)
-        Label(sp, text='图片压缩至').place(x=220, y=30)
-        mrs=IntVar()
-        mrssb=Spinbox(sp,width=10,textvariable=mrs,from_=0,to=99999,increment=10)
-        mrssb.place(x=290, y=30)
-        mrs.set(int(minramsize/1024))
-        Label(sp, text='彩色图片缩放质量(上限95)').place(x=10,y=110)
-        ciq = IntVar()
-        ciqsb=Spinbox(sp,from_=10,to=95,increment=1,textvariable = ciq,width=10)
-        ciq.set(colorimgquality)
-        ciqsb.place(x=170, y=110)
-        ss=IntVar()
-        sscb=Checkbutton(sp,text='不再自动弹出设置界面',variable=ss)
-        if showsettings=='Y':
-            ss.set(0)
-        else:
-            ss.set(1)
-        sscb.place(x=10,y=150)
-        def savesettings():
-            # 保存设置
-            global minpicnum, savepath, minramsize, colorimgquality, showsettings
-            if not os.path.exists(spentry.get()):
-                win32api.MessageBox(0, "保存地址不存在", "提醒",win32con.MB_ICONASTERISK)
-                return False
-            minpicnum = mpn.get()
-            savepath = spentry.get()
-            minramsize=mrs.get()*1024
-            colorimgquality=ciq.get()
-            if 1==ss.get():
-                showsettings='N'
-            else:
-                showsettings='Y'
             cf = configparser.ConfigParser()
-            cf["settings"] = {'minpicnum': minpicnum, 'savepath': savepath, 'minramsize': minramsize,
-                              'colorimgquality': colorimgquality, 're': initre, 'showsettings': showsettings}
-            with open("config.ini", 'w') as f:
-                cf.write(f)
-                writeinformation(f)
-        Button(sp,text='保存设置',command=savesettings).place(x=320,y=145)
-        def outset():
-            #检测有没有数据修改，有则询问是否保存,如果地址输入错误则默认不询问
-            if os.path.exists(spentry.get()):
-                global minpicnum, savepath, minramsize, colorimgquality, showsettings
-                if 1 == ss.get():
-                    tss = 'N'
-                else:
-                    tss = 'Y'
-                if minpicnum!=mpn.get() or savepath!=spentry.get() or minramsize!=mrs.get()*1024 or colorimgquality!=ciq.get() or tss!=showsettings:
-                    if win32api.MessageBox(0,"设置被预修改，是否保存","提示",win32con.MB_YESNO)==6:
-                        savesettings()
-            sp.destroy()
-            if not s.ifmain:
-                s.mainpage()
-        Button(sp, text='退出设置', command=outset).place(x=420, y=145)
-        sp.pack_propagate(0)
-        sp.pack()
-    #用于改变暂停状态
-    def hang(s):
-        if  s.inputbutton['state']==NORMAL:
-            return False
-        global hangflag
-        if not hangflag:
-            hangflag = True
-            s.hangbutton['text'] = '继续'
-        else:
-            hangflag = False
-            s.hangbutton['text'] = '暂停'
-    # 打开主页面
-    def mainpage(s):
-        # 打开设置
-        s.ifmain=True
-        s.hangbutton=Button(s.root,text='暂停',command=s.hang)
-        s.hangbutton.place(x=100,y=160)
-        def opensetpage():
-            s.setpage()
-        s.tosetbutton=Button(s.root,text='打开设置界面',command=opensetpage)
-        s.tosetbutton.place(x=140, y=160)
-        def opensavedir():
-            global savepath
-            cmd = r'start explorer ' + savepath.replace('/', '\\')
-            os.system(cmd)
-        Button(s.root, text='打开保存目录', command=opensavedir).place(x=230,y=160)
-        # 输入目录地址栏
-        Label(s.root, text='请输入目录地址：').place(x=10, y=10)
-        s.input = Entry(s.root, width=45)
-        s.input.place(x=120, y=10)
-        s.input.bind('<Key-Return>', s.s)
-        s.inputbutton = Button(s.root, text='确定', command=s.s)
-        s.inputbutton.place(x=450, y=5)
-        # 总进度条栏
-        s.wholenum=StringVar()
-        Label(s.root,textvariable=s.wholenum).place(x=350,y=165)
-        s.bar1label = Label(s.root, text='总进度：')
-        s.bar1label.place(x=10, y=50)
-        s.bar1 = Canvas(s.root, width=400, height=22, bg="white")
-        s.fillline1 = s.bar1.create_rectangle(1.5, 1.5, 0, 50, width=0, fill="green")
-        s.bar1.place(x=10, y=75)
-        s.bar1perlab = Label(s.root, text='')
-        s.bar1perlab.place(x=430, y=75)
-        # 分进度条栏
-        s.bar2label = Label(s.root, text='分进度：')
-        s.bar2label.place(x=10, y=100)
-        s.bar2 = Canvas(s.root, width=400, height=22, bg="white")
-        s.fillline2 = s.bar2.create_rectangle(1.5, 1.5, 0, 50, width=0, fill="green")
-        s.bar2.place(x=10, y=125)
-        s.bar2perlab = Label(s.root, text='')
-        s.bar2perlab.place(x=430, y=125)
-        # 显示详情栏
-        s.textexsit = False
-        s.textbutton = Button(s.root, text='显示详情信息', command=s.shownclosetext)
-        s.textbutton.place(x=10, y=160)
-        s.root.protocol("WM_DELETE_WINDOW", s.guiclosing)
-        # 日志信息
-        s.logaddtext = ''
-
-    def __init__(s):
-        s.root = Tk(className='图片批量转PDF')
-        s.root.resizable(0, 0)
-        s.root.geometry(beinmid(s.root, 500, 200))
-        s.ifmain = False
-        s.warnlogtext='' #记录一些制作中的警告信息：１－被制作的某文件夹内图片数目与被制作入ＰＤＦ的图片数目不符
-        global showsettings
-        if showsettings == 'Y':
-            s.setpage()
-        else:
-            s.mainpage()
-        s.root.mainloop()
-    # 点击关闭按钮时的询问
-    def guiclosing(s):
-        if s.input['state']==DISABLED:
-            global hangflag
-            if not hangflag:
-                hangflag = True
-                s.hangbutton['text'] = '继续'
-            if win32api.MessageBox(0,"任务进行中,是否退出","提示",win32con.MB_YESNO)==6 :
-                global stopflag
-                stopflag = True
-                s.root.destroy()
-            else:
-                if hangflag:
-                    hangflag = False
-                    s.hangbutton['text'] = '暂停'
-        else:
-            s.root.destroy()
-            import sys
-            sys.exit()
-
-    # 以下两个函数与开始相关
-    def s(s,*k):
-        if s.input['state']!=DISABLED:
-            threadit(s.start,0)
-            #s.start(0)
-    # 开始制作pdf
-    def start(s,event):
-        try:
-            # 设置变化信息
-            s.logaddtext = ''
-            s.input['state']=DISABLED
-            s.inputbutton['state']=DISABLED
-            s.tosetbutton['state']=DISABLED
-            s.updatebar1(0,0,0)
-            s.updatebar2(0, 0,0)
-            # 正式开始
-            rootpath =s.input.get()
-            if rootpath == '':
-                s.end()
-                return False
-            if rootpath[-1] == '\\' or rootpath[-1] == '/':
-                rootpath = rootpath[:-1]
-            s.pnlog(time.asctime(time.localtime(time.time())) + '\n')
-            s.pnlog(rootpath + '\n\n')
-            if not os.path.isdir(rootpath):
-                s.pnlog('目录地址不正确\n')
-            else:
-                global dir_name
-                global savepath
-                dir_name = []
-                throughall(rootpath, False) # 用于更新dir_name
-                #　删除dirname 中已经存在pdf的项目
-                tempdnlist=dir_name[:]
-                s.logaddtext += '++++++++++++++++++++++++++++++++\n'
-                s.logaddtext += '\n将制作的内容整理：\n'
-                notrepetlist=[]    #   用于保证不输出重复的内容
-                for dn in tempdnlist:
-                    if os.path.exists(savepath + '/' + dn[1] + ".pdf") and dn[1] not in notrepetlist:
-                        s.pnlog(dn[1] + ".pdf 已存在\n")
-                        dir_name.remove(dn)
-                    notrepetlist.append(dn[1])
-                global bar1wholenum
-                bar1wholenum = len(dir_name)
-                serious = findserious() #　serious用于存放检测出的成系列的内容，并将dir_name、即总内容中削去系列内容
-                for i in dir_name:
-                    s.logaddtext += i[1]+'\n'
-                if serious: # 存在系列时，先对系列做一次整理
-                    tempdict = serious.copy()
-                    s.logaddtext += '\n系列项目：\n'
-                    for sename, li in tempdict.items():  # 首先预处理一下，删除多余的总进度
-                        s.logaddtext += '【%s】\n'%sename
-                        for i in li:
-                            s.logaddtext += '\t'+i+'\n'
-                        if os.path.exists(savepath + '/' + sename + ".pdf"):
-                            s.pnlog(sename + ".pdf 已存在\n\n")
-                            del serious[sename]
-                            bar1wholenum -= len(li)
-                    s.logaddtext+='++++++++++++++++++++++++++++++++\n以上共%d本，含系列%d部%d本\n'%(bar1wholenum,len(serious),bar1wholenum-len(dir_name))
-                else:
-                    s.logaddtext += '++++++++++++++++++++++++++++++++\n以上共%d本\n' % bar1wholenum
-                s.logaddtext += '++++++++++++++++++++++++++++++++\n\n'
-                s.wholenum.set('检索到%d本,输出%d本'%(bar1wholenum,len(dir_name)+(len(serious)if serious else 0)))
-                # 正式开始进行转化
-                if bar1wholenum!=0 : #若总进度总值为０，则代表无需进行转换了
-                    global bar1nownum
-                    bar1nownum = 0
-                    for num, li in enumerate(dir_name):
-                        path, pdfname = li[0], li[1]
-                        s.updatebar1(bar1wholenum, bar1nownum,pdfname)
-                        result = s.dirpictopdf(path, pdfname)
-                        bar1nownum+=1
-                        s.updatebar1(bar1wholenum, bar1nownum,pdfname)
-                        if result == 3:
-                            continue
-                    if serious and len(serious)!=0:   #若系列字典长度为０，则代表无需进行转换了
-                        for sename,li in serious.items():   #　ｓｅｎａｍｅ指的是系列名，即最后做成的ＰＤＦ名称，li表示系列包含的路径列表
-                            s.updatebar1(bar1wholenum, bar1nownum, sename+' [0/%d]'%len(li))
-                            result = s.dirpictopdf(li, sename)
-                            if result == 3:
-                                continue
-                            #　ｂａｒ１的更新放在dirpictupdf中了
-                else:
-                    s.pnlog('没有需要转化的文件夹\n')
-            nowtime = time.localtime(time.time())
-            s.pnlog(time.asctime(nowtime) + '\n')
-            s.pnlog('==================================\n')
-        except Exception as e:
-            def isnottheseerror(e): #　排除这些超级沙雕的错误（因为rootgui关闭后有些程序仍然在运行，会因为没有控件了而自动终止）
-                errorlist=['invalid command name ".!canvas2"','invalid command name ".!canvas1"']
-                for error in errorlist:
-                    if e == error:
-                        return  False
-                return  True
-            if isnottheseerror(str(e)):     # 如果不是这些错误就执行下面的内容
-                import traceback
-                import win32api
-                global processpic
-                s.pnlog('\n==================================\n')
-                s.logaddtext +='发生错误：\n'
-                if processpic:
-                    s.logaddtext+='错误时进度在：%s\n'%processpic
-                try:
-                    global pdf
-                    if pdf:
-                        pdf.close()
-                except:
-                    s.logaddtext+='pdf可能未关闭\n'
-                s.logaddtext+='\n'+traceback.format_exc()+'\n'
-                win32api.MessageBox(0, "发生一个错误，请查看日志文件", "提醒",win32con.MB_ICONASTERISK)
-        nowtime = time.localtime(time.time())
-        outputtime = '%s-%s-%s-%s-%s' % (nowtime.tm_year, nowtime.tm_mon, nowtime.tm_mday, nowtime.tm_hour, nowtime.tm_min)
-        with open('log/%s.txt' % outputtime, 'w+', encoding='utf-8') as f:
-            if s.warnlogtext!='':
-                f.write('【可能存在的风险制品警告】\n')
-                f.write(s.warnlogtext)
-                f.write('\n++++++++++++++++++++++++\n\n')
-            f.write(s.logaddtext)
-        try:
-            s.end()
-        except:
-            pass
-    def end(s): # 停止制作pdf
-        s.input['state']=NORMAL
-        s.inputbutton['state'] = NORMAL
-        s.tosetbutton['state'] = NORMAL
-
-    # 打印+准入日志
-    def pnlog(s,text):
-        #print(text, end='')
-        if s.logaddtext!='' :
-            s.updatetext(text)
-        s.logaddtext += text
-
-
-    def up(s,text, t):
-        text.insert(END, t)
-        text.see(END)
-    # 更新详情说明
-    def updatetext(s,text):
-        if s.textexsit:
-            nowtext=s.text.get('1.0','end')
-            if nowtext!='\n' and  nowtext!='' :
-                threadit(s.up,s.text,text)
-
-    def _get_imgdata_size(self,img):
-        img_bytes = BytesIO()
-        img.save(img_bytes, format='JPEG')
-        return img_bytes.tell()
-
-    # contractimg的中间函数，保存错误时返回False
-    def resave(s,img, path, newpath, quality):
-        # 对于其他模式的需要先转化为RGB模式才能保存为JPG
-        if img.mode != 'RGB':
-            img = img.convert('RGB')
-        try:
-            img.save(newpath, quality=quality, format='JPEG')
-            tempimg=Image.open(newpath)
-            #newramsize = s._get_imgdata_size(tempimg)
-            newramsize=os.path.getsize(newpath)
-            tempimg.close()
-        except:
-            s.pnlog(traceback.format_exc()+'\n')
-            newramsize=None
-        return newramsize
-    # 压缩图片,其中imgname参数带有文件后缀,保存为一个新文件,返回保存的图片的新地址
-    def contractimg(s,path, imgname):
-        global minramsize
-        global colorimgquality
-        img = Image.open(path + '/' + imgname)
-        # 获取图片文件的大小
-        ramsize=os.path.getsize(path + '/' + imgname)
-        #ramsize = s._get_imgdata_size(img)
-
-        # 根据图片是否为有色图片，将有色图片的保存精度调高
-        if is_color_image(img):
-            s.pnlog('%s ' % imgname)
-            newpath = 'tempfiles/'+imgname[:imgname.rfind('.')] + 'resize.jpg'
-            newramsize = s.resave(img, path, newpath, colorimgquality)
-        else:
-            step=5
-            quality=90
-            newramsize=ramsize
-            newpath = 'tempfiles/' + imgname[:imgname.rfind('.')] + 'resize.jpg'
-            while newramsize > minramsize:
-                newramsize = s.resave(img, path, newpath, quality)
-                if newramsize is None:
-                    print(quality, ramsize, newramsize)
-                    s.pnlog('%s转化失败，跳过该本\n'%(path + '/' + imgname))
-                    return newpath, ramsize, None
-                #print(quality,ramsize, newramsize)
-                if quality-step<30:
-                    break
-                quality -= step
-            if quality==90:# 没事也压缩一下，确保图片模式一致
-                newramsize = s.resave(img, path, newpath, 90)
-        img.close()
-        return newpath, ramsize, newramsize
-
-    # 更新进度栏，输入：总数，当前进度数
-    def updatebar1(s,whole,process,title):
-        if whole==0 and process==0:
-            s.bar1.coords(s.fillline1, (0, 0, 0, 50))
-            s.bar1perlab['text'] = ''
-            return False
-        percent=process/whole
-        showwidth=int(int(s.bar1['width'])*percent)
-        s.bar1label['text']='总进度：%s'%title
-        s.bar1perlab['text']='%.2f%%'%(percent*100)
-        s.bar1.coords(s.fillline1, (0, 0, showwidth, 50))
-        s.root.update()
-    def updatebar2(s,whole,process,title):
-        if whole==0 and process==0:
-            s.bar2.coords(s.fillline2, (0, 0, 0, 50))
-            s.bar2perlab['text']=''
-            return False
-        percent=process/whole
-        showwidth=int(int(s.bar2['width'])*percent)
-        s.bar2label['text'] = '分进度：%s' % title
-        s.bar2perlab['text']='%.2f%%'%(percent*100)
-        s.bar2.coords(s.fillline2, (0, 0, showwidth, 50))
-        s.root.update()
-        global hangflag
-        global hangtime
-        while hangflag:
-            time.sleep(1)
-            hangtime+=1
-    # 显示或取消显示详情信息
-    def shownclosetext(s):
-        if s.textexsit:
-            s.text.destroy()
-            s.textbutton['text']='显示详情信息'
-            s.textexsit = False
-            s.root.geometry('500x200')
-        else:
-            s.root.geometry('500x400')
-            s.text=Text(s.root,width=67,height=14)
-            s.textbutton['text'] = '关闭详情信息'
-            s.text.place(x=10,y=200)
-            nowtext = s.text.get('1.0', 'end')
-            if nowtext=='\n' or nowtext=='' :
-                threadit(s.up, s.text, s.logaddtext)
-            s.textexsit=True
-
-    # 保存pdf文件，并关闭PDF文件，释放内存,失败则返回否
-    def savepdf(s,pdf,pdfname):
-        try:
-            pdf.save(savepath + '/' + pdfname + ".pdf")
-            pdf.close()
-            return True
-        except:
-            pdf.close()
-            s.pnlog('系统储存空间不足或保存路径有误！\n\n')
-            os.remove(savepath + '/' + pdfname + ".pdf")
-            return False
-    #　插入图片到pdf。输入地址、图片列表、源储存体积、新储存体积、pdf；返回 源储存体积、新储存体积、pdf
-    def piclisttopdf(s, dirpath,piclist,ramsizesum,newramsizesum,pdf):
-        global processpic
-        piccount=0
-        for num, pic in enumerate(piclist):
-            processpic=pic # 更新图片进度
-            # 判断是否为图片,若不是则跳过此文件
-            if not isimage(dirpath + '/' + pic):
-                continue
-            piccount +=1
-            s.updatebar2(len(piclist), num, pic)
-            # 缩放为新图片
-            picpath, ramsize, newramsize = s.contractimg(dirpath, pic)
-            if newramsize is None:
-                os.remove(picpath)
-                return 0,0,pdf,None
-            ramsizesum += ramsize
-            newramsizesum += newramsize
-            # 打开图片
-            img = fitz.open(picpath)
-            # 转化为PDF数据
-            pdfbytes = img.convertToPDF()
-            # 将图片转化为PDF
-            temppdf = fitz.open("pdf", pdfbytes)
-            # temppdf的内容插入到新建的PDF中
-            pdf.insertPDF(temppdf)
-            temppdf.close()
-            # 删除缩放的新图片
+            cf.read(self.CONFIG_FILE,encoding='utf-8')
             try:
-                os.remove(picpath)
+                self.min_pic_num = int(cf.get("settings", "minpicnum"))
+                self.save_path = cf.get("settings", "savepath")
+                self.min_ram_size = int(cf.get("settings", "minramsize"))
+                self.color_img_quality = int(cf.get("settings", "colorimgquality"))
+                self.re_pattern = cf.get("settings", "re")
+                self.show_settings = cf.get("settings", "showsettings", fallback='Y')
+            except (configparser.NoSectionError, configparser.NoOptionError, ValueError):
+                # 若配置损坏，重新生成
+                self._write_default_config()
+
+    def save(self):
+        """将当前设置写入配置文件"""
+        cf = configparser.ConfigParser()
+        cf["settings"] = {
+            'minpicnum': str(self.min_pic_num),
+            'savepath': self.save_path,
+            'minramsize': str(self.min_ram_size),
+            'colorimgquality': str(self.color_img_quality),
+            're': self.re_pattern,
+            'showsettings': self.show_settings
+        }
+        with open(self.CONFIG_FILE, 'w',encoding='utf-8') as f:
+            cf.write(f)
+            self._write_config_comments(f)
+
+    def _write_default_config(self):
+        """写入默认配置文件"""
+        cf = configparser.ConfigParser()
+        cf["settings"] = {
+            'minpicnum': str(self.DEFAULT_MIN_PIC_NUM),
+            'savepath': self.DEFAULT_SAVE_PATH,
+            'minramsize': str(self.DEFAULT_MIN_RAM_SIZE),
+            'colorimgquality': str(self.DEFAULT_COLOR_IMG_QUALITY),
+            're': self.DEFAULT_RE_PATTERN,
+            'showsettings': self.DEFAULT_SHOW_SETTINGS
+        }
+        with open(self.CONFIG_FILE, 'w') as f:
+            cf.write(f)
+            self._write_config_comments(f)
+
+    def _write_config_comments(self, f):
+        """向配置文件追加说明注释"""
+        comments = """
+# 本文件为配置文件
+# minpicnum：文件夹内图片的最少数目
+# savepath：PDF保存路径
+# minramsize：单图片压缩到的最小体积，单位字节
+# colorimgquality：彩色图片的最低压缩质量(上限99，10大约压缩到原来的1/5)
+# re：自动匹配文件夹名称的正则，若符合则选为生成的PDF名称
+# showsettings：打开软件时是否显示设置界面，Y/N
+"""
+        f.write(comments)
+
+# ------------------------------ GUI 主类 ------------------------------
+class ImageToPdfApp:
+    def __init__(self):
+        self.config = Config()
+        self.root = Tk(className='图片批量转PDF')
+        self.root.resizable(0, 0)
+        center_window(self.root, 500, 200)
+
+        # 界面控件变量
+        self.input_entry = None
+        self.confirm_button = None
+        self.settings_button = None
+        self.hang_button = None
+        self.open_dir_button = None
+        self.text_widget = None
+        self.text_button = None
+        self.bar1_label = None
+        self.bar1_canvas = None
+        self.bar1_fill = None
+        self.bar1_percent_label = None
+        self.bar2_label = None
+        self.bar2_canvas = None
+        self.bar2_fill = None
+        self.bar2_percent_label = None
+        self.whole_num_label = None
+
+        # 状态变量
+        self.show_text = False          # 是否显示详情文本框
+        self.log_text = ''              # 累积的日志信息
+        self.warning_log = ''            # 警告信息
+        self.hang_flag = False           # 暂停标志
+        self.hang_time = 0                # 暂停累计时间（秒）
+        self.stop_flag = False            # 停止标志（窗口关闭时）
+        self.current_pic = ''             # 当前处理的图片名（用于错误日志）
+        self.pdf_doc = None                # 当前PDF文档对象
+
+        # 数据变量
+        self.valid_folders = []            # 格式：[(路径, PDF名), ...]
+        self.total_count = 0                # 总任务数
+        self.current_index = 0               # 当前进度索引
+
+        # 创建界面
+        if self.config.show_settings == 'Y':
+            self.show_settings_page()
+        else:
+            self.show_main_page()
+
+        self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
+        self.root.mainloop()
+
+    # ------------------------------ 界面构建 ------------------------------
+    def show_settings_page(self):
+        """显示设置页面"""
+        # 清空原有内容
+        for widget in self.root.winfo_children():
+            widget.destroy()
+
+        frame = Frame(self.root, height=200, width=500)
+        frame.pack_propagate(0)
+        frame.pack()
+
+        Label(frame, text='设置页面', fg='red').place(x=230, y=0)
+
+        # 最低图片数量
+        Label(frame, text='最低图片数量').place(x=10, y=30)
+        self.min_pic_var = IntVar(value=self.config.min_pic_num)
+        Spinbox(frame, from_=0, to=1000, textvariable=self.min_pic_var, width=10).place(x=100, y=30)
+
+        # PDF保存路径
+        Label(frame, text='PDF保存地址').place(x=10, y=70)
+        self.save_path_var = StringVar(value=self.config.save_path)
+        Entry(frame, textvariable=self.save_path_var, width=50).place(x=100, y=70)
+
+        # 压缩大小（KB）
+        Label(frame, text='KB').place(x=380, y=30)
+        Label(frame, text='图片压缩至').place(x=220, y=30)
+        self.min_ram_kb = IntVar(value=self.config.min_ram_size // 1024)
+        Spinbox(frame, from_=0, to=99999, textvariable=self.min_ram_kb, width=10).place(x=290, y=30)
+
+        # 彩色图片质量
+        Label(frame, text='彩色图片缩放质量(上限95)').place(x=10, y=110)
+        self.color_quality_var = IntVar(value=self.config.color_img_quality)
+        Spinbox(frame, from_=10, to=95, textvariable=self.color_quality_var, width=10).place(x=170, y=110)
+
+        # 不再自动弹出设置界面
+        self.no_auto_settings_var = IntVar(value=1 if self.config.show_settings == 'N' else 0)
+        Checkbutton(frame, text='不再自动弹出设置界面', variable=self.no_auto_settings_var).place(x=10, y=150)
+
+        # 按钮
+        Button(frame, text='保存设置', command=self.save_settings).place(x=320, y=145)
+        Button(frame, text='退出设置', command=self.exit_settings).place(x=420, y=145)
+
+    def save_settings(self):
+        """保存设置到配置"""
+        new_path = self.save_path_var.get().strip()
+        if not os.path.exists(new_path):
+            MessageBox(0, "保存地址不存在", "提醒", MB_ICONASTERISK)
+            return
+        self.config.min_pic_num = self.min_pic_var.get()
+        self.config.save_path = new_path
+        self.config.min_ram_size = self.min_ram_kb.get() * 1024
+        self.config.color_img_quality = self.color_quality_var.get()
+        self.config.show_settings = 'N' if self.no_auto_settings_var.get() == 1 else 'Y'
+        self.config.save()
+
+    def exit_settings(self):
+        """退出设置页面，返回主页面"""
+        # 检查是否有未保存更改
+        if (self.config.min_pic_num != self.min_pic_var.get() or
+            self.config.save_path != self.save_path_var.get() or
+            self.config.min_ram_size != self.min_ram_kb.get() * 1024 or
+            self.config.color_img_quality != self.color_quality_var.get() or
+            ('N' if self.no_auto_settings_var.get() == 1 else 'Y') != self.config.show_settings):
+            if MessageBox(0, "设置已被修改，是否保存？", "提示", MB_YESNO) == 6:
+                self.save_settings()
+        self.show_main_page()
+
+    def show_main_page(self):
+        """显示主操作页面"""
+        for widget in self.root.winfo_children():
+            widget.destroy()
+
+        # 输入目录
+        Label(self.root, text='请输入目录地址：').place(x=10, y=10)
+        self.input_entry = Entry(self.root, width=45)
+        self.input_entry.place(x=120, y=10)
+        self.input_entry.bind('<Key-Return>', lambda e: self.start_conversion())
+        self.confirm_button = Button(self.root, text='确定', command=self.start_conversion)
+        self.confirm_button.place(x=450, y=5)
+
+        self.use_series_var=IntVar(value=0)
+        self.series_checkbutton=Checkbutton(self.root, text="是否自动将同一系列书名制作成一份PDF(否则多份)", variable=self.use_series_var, onvalue=1, offvalue=0)
+        self.series_checkbutton.place(x=10,y=30)
+
+
+        # 进度条1（总进度）
+        self.bar1_label = Label(self.root, text='总进度：')
+        self.bar1_label.place(x=10, y=50)
+        self.bar1_canvas = Canvas(self.root, width=400, height=22, bg="white")
+        self.bar1_fill = self.bar1_canvas.create_rectangle(1.5, 1.5, 0, 50, width=0, fill="green")
+        self.bar1_canvas.place(x=10, y=75)
+        self.bar1_percent_label = Label(self.root, text='')
+        self.bar1_percent_label.place(x=430, y=75)
+
+        # 进度条2（分进度）
+        self.bar2_label = Label(self.root, text='分进度：')
+        self.bar2_label.place(x=10, y=100)
+        self.bar2_canvas = Canvas(self.root, width=400, height=22, bg="white")
+        self.bar2_fill = self.bar2_canvas.create_rectangle(1.5, 1.5, 0, 50, width=0, fill="green")
+        self.bar2_canvas.place(x=10, y=125)
+        self.bar2_percent_label = Label(self.root, text='')
+        self.bar2_percent_label.place(x=430, y=125)
+
+        # 底部按钮
+        self.hang_button = Button(self.root, text='暂停', command=self.toggle_pause)
+        self.hang_button.place(x=100, y=160)
+        self.settings_button = Button(self.root, text='打开设置界面', command=self.show_settings_page)
+        self.settings_button.place(x=140, y=160)
+        self.open_dir_button = Button(self.root, text='打开保存目录', command=self.open_save_dir)
+        self.open_dir_button.place(x=230, y=160)
+        self.text_button = Button(self.root, text='显示详情信息', command=self.toggle_text_widget)
+        self.text_button.place(x=10, y=160)
+
+        self.whole_num_label = Label(self.root, text='')
+        self.whole_num_label.place(x=350, y=165)
+
+        self.root.geometry('500x200')
+
+    def toggle_pause(self):
+        """暂停/继续转换"""
+        if self.confirm_button['state'] == DISABLED:  # 转换进行中
+            self.hang_flag = not self.hang_flag
+            self.hang_button['text'] = '继续' if self.hang_flag else '暂停'
+
+    def open_save_dir(self):
+        """在资源管理器中打开保存目录"""
+        t=self.config.save_path.replace("/", "\\")
+        os.system(f'start explorer {t}')
+
+    def toggle_text_widget(self):
+        """显示/隐藏详细日志文本框"""
+        if self.show_text:
+            self.text_widget.destroy()
+            self.text_button['text'] = '显示详情信息'
+            self.show_text = False
+            self.root.geometry('500x200')
+        else:
+            self.root.geometry('500x400')
+            self.text_widget = Text(self.root, width=67, height=14)
+            self.text_button['text'] = '关闭详情信息'
+            self.text_widget.place(x=10, y=200)
+            if self.log_text:
+                self.text_widget.insert(END, self.log_text)
+                self.text_widget.see(END)
+            self.show_text = True
+
+    def on_closing(self):
+        """窗口关闭事件处理"""
+        if self.confirm_button['state'] == DISABLED:  # 任务进行中
+            if not self.hang_flag:
+                self.hang_flag = True
+                self.hang_button['text'] = '继续'
+            if MessageBox(0, "任务进行中，是否退出？", "提示", MB_YESNO) == 6:
+                self.stop_flag = True
+                self.root.destroy()
+            else:
+                self.hang_flag = False
+                self.hang_button['text'] = '暂停'
+        else:
+            self.root.destroy()
+
+    # ------------------------------ 核心转换逻辑 ------------------------------
+    def start_conversion(self):
+        """开始转换的入口（由按钮或回车触发）"""
+        if self.confirm_button['state'] == DISABLED:
+            return
+        thread_it(self._conversion_thread)
+
+    def _conversion_thread(self):
+        """转换线程的主函数"""
+        try:
+            # 禁用界面控件
+            self.input_entry['state'] = DISABLED
+            self.confirm_button['state'] = DISABLED
+            self.settings_button['state'] = DISABLED
+            self.reset_progress_bars()
+
+            root_dir = self.input_entry.get().strip()
+            if not root_dir:
+                self._finish_conversion()
+                return
+            # 去除末尾分隔符
+            root_dir = root_dir.rstrip('\\/')
+
+            self.log(f"{time.asctime()}\n{root_dir}\n\n")
+            if not os.path.isdir(root_dir):
+                self.log('目录地址不正确\n')
+                self._finish_conversion()
+                return
+
+            # 1. 扫描所有符合条件的子文件夹
+            self.valid_folders = []
+            self._scan_folders(root_dir, '')
+
+            # 2. 过滤掉已经存在PDF的项
+            self._filter_existing_pdfs()
+
+            # 3. 检测系列
+            series_dict={}
+            if self.use_series_var.get()==1:
+                series_dict,self.valid_folders = find_series_in_folders(self.valid_folders)
+                # 将系列信息加入日志
+                self.log('将制作的内容整理：\n')
+                for folder_path, pdf_name in self.valid_folders:
+                    self.log(f"{pdf_name}\n")
+            if series_dict:
+                self.log('\n系列项目：\n')
+                for series_name, path_list in series_dict.items():
+                    self.log(f"【{series_name}】\n")
+                    for p in path_list:
+                        self.log(f"\t{p}\n")
+                    # 检查系列总PDF是否已存在
+                    if os.path.exists(os.path.join(self.config.save_path, series_name + ".pdf")):
+                        self.log(f"{series_name}.pdf 已存在，跳过\n\n")
+                        del series_dict[series_name]
+
+            self.total_count = len(self.valid_folders) + sum([len(v) for v in series_dict.values()])
+
+            self.whole_num_label.config(text=f"非系列{len(self.valid_folders)}本 | {len(series_dict)}个系列")
+
+            if self.total_count == 0:
+                self.log('没有需要转换的文件夹\n')
+                self._finish_conversion()
+                return
+
+            # 4. 开始逐个转换
+            self.current_index = 0
+            for path, pdf_name in self.valid_folders:
+                self._update_total_progress(pdf_name)
+                result = self._folder_to_pdf(path, pdf_name)
+                self.current_index += 1
+                self._update_total_progress(pdf_name)
+                if result == 3:  # 存储空间不足等错误
+                    continue
+
+            if series_dict:
+                for series_name, path_list in series_dict.items():
+                    self._update_total_progress(f"{series_name} [0/{len(path_list)}]")
+                    result = self._folder_to_pdf(path_list, series_name)
+                    if result == 3:
+                        continue
+                    # 总进度在内部已更新
+
+            self.log(f"\n{time.asctime()}\n==================================\n")
+
+        except Exception as e:
+            # 捕获异常并记录
+            self.log('\n==================================\n发生错误：\n')
+            if self.current_pic:
+                self.log(f'错误时进度在：{self.current_pic}\n')
+            if self.pdf_doc:
+                self.pdf_doc.close()
+            self.log(traceback.format_exc())
+            MessageBox(0, "发生一个错误，请查看日志文件", "提醒", MB_ICONASTERISK)
+        finally:
+            # 保存日志到文件
+            self._save_log_to_file()
+            self._finish_conversion()
+
+    def _scan_folders(self, current_path, inherited_pdf_name):
+        """
+        递归扫描文件夹，将符合条件的加入 valid_folders
+        inherited_pdf_name 用于传递上层匹配到的系列名
+        """
+        # 检查当前目录名是否符合正则
+        dir_name = get_dir_name(current_path)
+        if re.search(self.config.re_pattern, dir_name):
+            inherited_pdf_name = dir_name
+
+        # 获取子项
+        try:
+            items = os.listdir(current_path)
+        except PermissionError:
+            return
+
+        # 先递归子文件夹
+        for item in items:
+            full = os.path.join(current_path, item)
+            if os.path.isdir(full):
+                self._scan_folders(full, inherited_pdf_name)
+
+        # 判断当前文件夹内图片数量是否达标
+        image_count = sum(1 for f in items if is_image_file(os.path.join(current_path, f)))
+        if image_count >= self.config.min_pic_num:
+            pdf_name = inherited_pdf_name if inherited_pdf_name else dir_name
+            self.valid_folders.append([current_path, pdf_name])
+
+    def _filter_existing_pdfs(self):
+        """从 valid_folders 中移除已经存在同名 PDF 的项"""
+        filtered = []
+        seen_names = set()
+        for path, name in self.valid_folders:
+            pdf_path = os.path.join(self.config.save_path, name + ".pdf")
+            if os.path.exists(pdf_path) and name not in seen_names:
+                self.log(f"{name}.pdf 已存在\n")
+            else:
+                filtered.append([path, name])
+                seen_names.add(name)
+        self.valid_folders = filtered
+
+    def _folder_to_pdf(self, folder_input, pdf_name):
+        """
+        将文件夹（或文件夹列表）转换为 PDF
+        folder_input: 可以是单个路径字符串，也可以是路径列表（系列）
+        返回值：0成功，1文件夹不存在，3存储空间不足等错误
+        """
+        self.log(f"{pdf_name}\n")
+        start_time = time.time()
+        self.hang_time = 0
+
+        # 确定要处理的路径列表
+        if isinstance(folder_input, str):
+            path_list = [folder_input]
+        else:
+            path_list = folder_input
+
+        # 检查所有路径是否存在
+        for p in path_list:
+            if not os.path.isdir(p):
+                return 1
+
+        # 创建空白 PDF
+        self.pdf_doc = fitz.open()
+        total_old_size = 0
+        total_new_size = 0
+
+        if len(path_list) > 1:
+            # 系列模式：多个文件夹
+            for idx, folder in enumerate(path_list):
+                image_files = self._get_image_files(folder)
+                if not image_files:
+                    continue
+                self.log(f"排序演示 {image_files[:max(len(image_files)//10, 15)]}……\n")
+                self.log('彩色页： ')
+                total_old_size, total_new_size, self.pdf_doc, pic_count = self._insert_images_to_pdf(
+                    folder, image_files, total_old_size, total_new_size, self.pdf_doc
+                )
+                self.current_index += 1
+                self._update_total_progress(f"{pdf_name} [{idx+1}/{len(path_list)}]")
+                if pic_count == 0:
+                    return 3
+                # 记录警告：图片数与文件数不符
+                self._check_image_count(folder, pic_count, pdf_name)
+        else:
+            # 单文件夹模式
+            folder = path_list[0]
+            image_files = self._get_image_files(folder)
+            if not image_files:
+                return 3
+            self.log(f"排序演示 {image_files[:max(len(image_files)//10, 15)]}……\n")
+            self.log('彩色页： ')
+            total_old_size, total_new_size, self.pdf_doc, pic_count = self._insert_images_to_pdf(
+                folder, image_files, total_old_size, total_new_size, self.pdf_doc
+            )
+            if pic_count == 0:
+                return 3
+            self._check_image_count(folder, pic_count, pdf_name)
+
+        self.log(f"\n体积变化：{total_old_size//1024**2}MB → {total_new_size//1024**2}MB\n")
+        if not self._save_pdf(self.pdf_doc, pdf_name):
+            return 3
+
+        elapsed = int(time.time() - start_time) - self.hang_time
+        self.log(f"历时{elapsed}秒\n\n")
+        return 0
+
+    def _get_image_files(self, folder):
+        """获取文件夹内所有图片文件，并自然排序"""
+        files = os.listdir(folder)
+        images = [f for f in files if is_image_file(os.path.join(folder, f))]
+        return natural_sort(images)
+
+    def _insert_images_to_pdf(self, folder, image_list, old_size_sum, new_size_sum, pdf_doc):
+        """
+        将图片列表插入 PDF 文档
+        返回 (old_sum, new_sum, pdf_doc, 实际处理的图片数量)
+        """
+        processed = 0
+        for idx, img_name in enumerate(image_list):
+            self.current_pic = img_name
+            self._update_sub_progress(len(image_list), idx, img_name)
+
+            # 压缩图片
+            temp_path, old_size, new_size = self._compress_image(folder, img_name)
+            if new_size is None:
+                os.remove(temp_path)
+                return old_size_sum, new_size_sum, pdf_doc, 0
+
+            old_size_sum += old_size
+            new_size_sum += new_size
+
+            # 插入到 PDF
+            img_doc = fitz.open(temp_path)
+            pdf_bytes = img_doc.convertToPDF()
+            temp_pdf = fitz.open("pdf", pdf_bytes)
+            pdf_doc.insertPDF(temp_pdf)
+            temp_pdf.close()
+            img_doc.close()
+
+            # 删除临时文件
+            try:
+                os.remove(temp_path)
             except:
                 pass
-            s.updatebar2(len(piclist), num+1,pic)
-        return ramsizesum,newramsizesum,pdf,piccount
-    # 文件夹目录内所有图片转为一个PDF，需要调用piclisttopdf 和 savepdf
-    # 未找到文件夹返回1，PDF文档已存在返回2(弃用),储存空间不足返回3
-    # 　dirpath 为输入的包含图片的文件夹目录地址
-    def dirpictopdf(s,dirpath, pdfname):
-        global savepath
-        s.pnlog(pdfname + '\n')
-        if type(dirpath)==type([]):
-            for i in dirpath:
-                if not os.path.isdir(i):
-                    return 1
+
+            self._update_sub_progress(len(image_list), idx + 1, img_name)
+            processed += 1
+
+        return old_size_sum, new_size_sum, pdf_doc, processed
+
+    def _compress_image(self, folder, img_name):
+        """
+        压缩单张图片，返回 (临时文件路径, 原大小, 新大小)
+        如果失败，新大小为 None
+        """
+        img_path = os.path.join(folder, img_name)
+        img = Image.open(img_path)
+        old_size = os.path.getsize(img_path)
+
+        # 判断是否为彩色
+        if is_color_image(img):
+            self.log(f"{img_name} ")
+            quality = self.config.color_img_quality
+            temp_path = os.path.join('tempfiles', img_name[:img_name.rfind('.')] + '_resize.jpg')
+            new_size = self._resave_image(img, temp_path, quality)
         else:
-            if not os.path.isdir(dirpath):
-                return 1
-        starttime = time.time()
-        # 建立一个空白的pdf
-        global pdf
-        pdf = fitz.open()
-        # 计算体积变化
-        ramsizesum = 0
-        newramsizesum = 0
-        if type(dirpath)==type([]): #判断是否是系列
-            for senum,dir in enumerate(dirpath):
-                piclist = os.listdir(dir)
-                wfcount=0
-                for p in piclist:
-                    if re.search('.[jJpP][pPnN][eE]?[gG]',p)!=None:
-                        wfcount+=1
-                    elif '.bmp' in p or '.BMP' in p:
-                        wfcount += 1
-                piclist = order(piclist)
-                aocount = len(piclist)
-                s.pnlog('排序演示' + str(piclist[:max(int(len(piclist) / 10), 15)]) + '……\n')
-                s.pnlog('彩色页： ')
-                ramsizesum, newramsizesum, pdf,piccount = s.piclisttopdf(dir, piclist, ramsizesum, newramsizesum, pdf)
-                global bar1nownum
-                global bar1wholenum
-                bar1nownum += 1
-                s.updatebar1(bar1wholenum, bar1nownum, pdfname + ' [%d/%d]' % (senum + 1, len(dirpath)))
-                if not piccount:    #无图片或者转换失败时，跳过这一本
-                    return 3
-                if wfcount != piccount:
-                    s.warnlogtext += '值:1  目标:%s %s\n' % (pdfname, dirpath)
-                s.pnlog('\n文件夹内总图片数：%d \n' % wfcount)
-                s.pnlog('排序后内总文件数：%d \n' % aocount)
-                s.pnlog('输出的总图片数：%d \n' % piccount)
-        else:
-            piclist = os.listdir(dirpath)
-            wfcount=0
-            for p in piclist: # wholefilecount 所有文件数目
-                if re.search('.[jJpP][pPnN][eE]?[gG]',p) != None:
-                    wfcount += 1
-                elif '.bmp' in p or '.BMP' in p:
-                    wfcount+=1
-            piclist = order(piclist)
-            aocount=len(piclist)    #afterorderedcount 排序后文件数目
-            s.pnlog('排序演示' + str(piclist[:max(int(len(piclist) / 10), 15)]) + '……\n')
-            s.pnlog('彩色页： ')
-            ramsizesum, newramsizesum, pdf,piccount=s.piclisttopdf( dirpath,piclist,ramsizesum,newramsizesum,pdf)
-            if not piccount:
-                return 3
-            if wfcount != piccount:
-                s.warnlogtext += '值:1  目标:%s %s\n'%(pdfname,dirpath)
-            s.pnlog('\n文件夹内总图片数：%d \n' %wfcount)
-            s.pnlog('排序后内总文件数：%d \n' %aocount)
-            s.pnlog('输出的总图片数：%d \n'%piccount)
-        s.pnlog('体积变化：%dMB→%dMB\n' % (int(ramsizesum / 1000000), int(newramsizesum / 1000000)))
-        if not s.savepdf(pdf, pdfname):
-            return 3
-        global hangtime
-        temptime=int(time.time() - starttime)-hangtime
-        s.pnlog('历时%d秒\n\n' %temptime )
-        if hangtime!=0:
-            hangtime=0
-    def __del__(s):
-        global pdf
+            # 灰度图：尝试逐步降低质量直到满足大小
+            quality = 90
+            step = 5
+            temp_path = os.path.join('tempfiles', img_name[:img_name.rfind('.')] + '_resize.jpg')
+            new_size = old_size
+            while new_size > self.config.min_ram_size and quality > 30:
+                new_size = self._resave_image(img, temp_path, quality)
+                if new_size is None:
+                    break
+                quality -= step
+            # 如果从未压缩过，至少压缩一次以确保格式统一
+            if quality == 90:
+                new_size = self._resave_image(img, temp_path, 90)
+
+        img.close()
+        return temp_path, old_size, new_size
+
+    def _resave_image(self, img, save_path, quality):
+        """以指定质量保存图片为 JPEG，返回文件大小；失败返回 None"""
         try:
-            pdf.close()
+            if img.mode != 'RGB':
+                img = img.convert('RGB')
+            img.save(save_path, quality=quality, format='JPEG')
+            return os.path.getsize(save_path)
         except:
-            pass
-        print('正常关闭')
+            self.log(traceback.format_exc() + '\n')
+            return None
+
+    def _save_pdf(self, pdf_doc, pdf_name):
+        """保存 PDF 到目标路径，返回是否成功"""
+        try:
+            pdf_path = os.path.join(self.config.save_path, pdf_name + ".pdf")
+            pdf_doc.save(pdf_path)
+            pdf_doc.close()
+            return True
+        except:
+            pdf_doc.close()
+            self.log('系统储存空间不足或保存路径有误！\n\n')
+            try:
+                os.remove(pdf_path)
+            except:
+                self.log(traceback.format_exc())
+            return False
+
+    def _check_image_count(self, folder, processed_count, pdf_name):
+        """检查文件夹内图片总数与处理数是否一致，不一致则记录警告"""
+        all_files = os.listdir(folder)
+        image_count = sum(1 for f in all_files if is_image_file(os.path.join(folder, f)))
+        if image_count != processed_count:
+            self.warning_log += f"值:1  目标:{pdf_name} {folder}\n"
+        self.log(f"\n文件夹内总图片数：{image_count}\n")
+        self.log(f"排序后总文件数：{len(all_files)}\n")
+        self.log(f"输出的总图片数：{processed_count}\n")
+
+    # ------------------------------ 进度更新与日志 ------------------------------
+    def reset_progress_bars(self):
+        """重置进度条"""
+        self.bar1_canvas.coords(self.bar1_fill, (0, 0, 0, 50))
+        self.bar1_percent_label.config(text='')
+        self.bar2_canvas.coords(self.bar2_fill, (0, 0, 0, 50))
+        self.bar2_percent_label.config(text='')
+
+    def _update_total_progress(self, title):
+        """更新总进度条"""
+        if self.total_count == 0:
+            return
+        percent = self.current_index / self.total_count
+        width = int(self.bar1_canvas['width']) * percent
+        self.bar1_canvas.coords(self.bar1_fill, (0, 0, width, 50))
+        self.bar1_label.config(text=f'总进度：{title}')
+        self.bar1_percent_label.config(text=f'{percent*100:.2f}%')
+        self.root.update()
+        self._check_pause()
+
+    def _update_sub_progress(self, total, current, title):
+        """更新分进度条"""
+        if total == 0:
+            return
+        percent = current / total
+        width = int(self.bar2_canvas['width']) * percent
+        self.bar2_canvas.coords(self.bar2_fill, (0, 0, width, 50))
+        self.bar2_label.config(text=f'分进度：{title}')
+        self.bar2_percent_label.config(text=f'{percent*100:.2f}%')
+        self.root.update()
+        self._check_pause()
+
+    def _check_pause(self):
+        """检查暂停标志，若暂停则循环等待"""
+        while self.hang_flag and not self.stop_flag:
+            time.sleep(1)
+            self.hang_time += 1
+
+    def log(self, message):
+        """记录日志并更新界面（如果详情窗口打开）"""
+        # print(message, end='')  # 如需控制台输出可取消注释
+        self.log_text += message
+        if self.show_text:
+            self.text_widget.insert(END, message)
+            self.text_widget.see(END)
+
+    def _save_log_to_file(self):
+        """将日志和警告写入文件"""
+        if not os.path.exists('log'):
+            os.mkdir('log')
+        now = time.localtime()
+        filename = f"log/{now.tm_year}-{now.tm_mon}-{now.tm_mday}-{now.tm_hour}-{now.tm_min}.txt"
+        with open(filename, 'w', encoding='utf-8') as f:
+            if self.warning_log:
+                f.write('【可能存在的风险制品警告】\n')
+                f.write(self.warning_log)
+                f.write('\n++++++++++++++++++++++++\n\n')
+            f.write(self.log_text)
+
+    def _finish_conversion(self):
+        """转换结束，恢复界面"""
+        self.input_entry['state'] = NORMAL
+        self.confirm_button['state'] = NORMAL
+        self.settings_button['state'] = NORMAL
+        self.hang_flag = False
+        self.hang_button['text'] = '暂停'
+
+    def __del__(self):
+        try:
+            if self.pdf_doc:
+                self.pdf_doc.close()
+        except:pass
 
 
-
-
-try:os.mkdir('tempfiles')
-except:pass
-g=Gui()
+# ------------------------------ 程序入口 ------------------------------
+if __name__ == '__main__':
+    # 创建临时文件夹
+    if not os.path.exists('tempfiles'):
+        os.mkdir('tempfiles')
+    app = ImageToPdfApp()
