@@ -310,7 +310,7 @@ class ImageToPdfApp:
         self.confirm_button.place(x=450, y=5)
 
         self.use_series_var=IntVar(value=0)
-        self.series_checkbutton=Checkbutton(self.root, text="是否自动将同一系列书名制作成一份PDF(否则多份)", variable=self.use_series_var, onvalue=1, offvalue=0)
+        self.series_checkbutton=Checkbutton(self.root, text="将同一系列的书名整合制作成单一份PDF", variable=self.use_series_var, onvalue=1, offvalue=0)
         self.series_checkbutton.place(x=10,y=30)
 
 
