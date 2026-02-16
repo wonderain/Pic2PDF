@@ -5,7 +5,8 @@ from threading import Thread
 from  random import randint
 from  win32api import GetSystemMetrics,MessageBox
 from win32con import SM_CXSCREEN,SM_CYSCREEN,MB_YESNO,MB_ICONASTERISK
-from multiprocessing import Pool,cpu_count,Queue
+from multiprocessing import Pool,cpu_count,Queue,Process
+from multiprocessing import Value as pValue
 from functools import partial
 
 def center_window(window, width, height):
@@ -189,23 +190,6 @@ def find_series_in_folders(folder_list):
     return series_dict,folder_list
 
 
-def simple_multiProcess(func,var_para,fix_para=[],process_num=1):
-    """
-    简单调用多进程，可变参数会放在固定参数之后传入
-    func最后的返回值被收集到一起返回，因此这个方法在收集结果上会比较慢
-    目前只能用这个是因为，multiprocessing 的一些共享变量无法传递复数，所以不方便做计算用
-    【注意】固定参数会被复制多分给多核进行隔离运算，内存占用奇大无比
-    @param func:
-    @param var_para: 可变参数
-    @param fix_para: 固定参数
-    @param process_num:
-    @return:
-    """
-    pnum=process_num if process_num<cpu_count() else cpu_count()
-    pool = Pool(pnum)
-    pf = partial(func,*fix_para)
-    rets = pool.map(pf,var_para)  # 最后数组里面的即是可变参数x数组
-    return rets
 
 def get_image_files(folder):
     """获取文件夹内所有图片文件，并自然排序"""

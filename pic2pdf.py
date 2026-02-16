@@ -5,6 +5,73 @@ import fitz
 from PIL import Image
 import configparser
 import re,time,os,traceback
+from queue import Empty as qEmpty
+
+# ------------------------------ 多进程相关 ------------------------------
+def deal_image_multi(imp,inqueue:Queue,outqueue:Queue,stop_flag:pValue,hang_flag:pValue,folder,color_img_quality,min_ram_size):
+    '''
+    子进程任务总线
+    :param inqueue:             multiprocessing.Queue   输入队列
+    :param outqueue:                                    输出队列，在总进程轮询
+    :param stop_flag:            multiprocessing.Value  控制是否终止
+    :param hang_flag:                                   控制暂停
+    :param folder:
+    :param color_img_quality:
+    :param min_ram_size:
+    :return:
+    '''
+    while stop_flag.value==0:
+        while hang_flag.value==1:
+            time.sleep(1)
+        try:
+            img_name = inqueue.get_nowait()
+        except qEmpty:
+            return
+        res=_compress_image_multi(folder, img_name, color_img_quality, min_ram_size,outqueue,imp)
+        outqueue.put(res)
+
+def _compress_image_multi(folder, img_name,color_img_quality,min_ram_size,outqueue,imp):
+    """
+    压缩单张图片，返回 (临时文件路径, 原大小, 新大小)
+    如果失败，新大小为 None
+    """
+    img_path = os.path.join(folder, img_name)
+    img = Image.open(img_path)
+    old_size = os.path.getsize(img_path)
+    temp_path = os.path.join('tempfiles', img_name[:img_name.rfind('.')] + '_resize.jpg')
+    iscolor=is_color_image(img)
+    # 判断是否为彩色
+    if iscolor:
+        quality = color_img_quality
+        new_size = _resave_image_multi(img, temp_path, quality,outqueue)
+    else:
+        # 灰度图：尝试逐步降低质量直到满足大小
+        quality = 90
+        step = 5
+
+        new_size = old_size
+        while new_size > min_ram_size and quality > 30:
+            new_size = _resave_image_multi(img, temp_path, quality,outqueue)
+            if new_size is None:
+                break
+            quality -= step
+        # 如果从未压缩过，至少压缩一次以确保格式统一
+        if quality == 90:
+            new_size = _resave_image_multi(img, temp_path, 90,outqueue)
+
+    img.close()
+    return img_name, old_size, new_size,iscolor,imp
+
+def _resave_image_multi(img, save_path, quality,outqueue):
+    """以指定质量保存图片为 JPEG，返回文件大小；失败返回 None"""
+    try:
+        if img.mode != 'RGB':
+            img = img.convert('RGB')
+        img.save(save_path, quality=quality, format='JPEG')
+        return os.path.getsize(save_path)
+    except:
+        outqueue.put(traceback.format_exc() + '\n')
+        return None
 
 
 # ------------------------------ 配置管理 ------------------------------
@@ -17,6 +84,7 @@ class Config:
     DEFAULT_RE_PATTERN = r'\[\S+\] \S+'
     DEFAULT_SHOW_SETTINGS = 'Y'
     CONFIG_FILE = "config.ini"
+    DEFAULT_MULTI_NUM = 1
 
     def __init__(self):
         self.min_pic_num = self.DEFAULT_MIN_PIC_NUM
@@ -25,6 +93,7 @@ class Config:
         self.color_img_quality = self.DEFAULT_COLOR_IMG_QUALITY
         self.re_pattern = self.DEFAULT_RE_PATTERN
         self.show_settings = self.DEFAULT_SHOW_SETTINGS
+        self.multi_num = self.DEFAULT_MULTI_NUM
         self.load()
 
     def load(self):
@@ -41,6 +110,7 @@ class Config:
                 self.color_img_quality = int(cf.get("settings", "colorimgquality"))
                 self.re_pattern = cf.get("settings", "re")
                 self.show_settings = cf.get("settings", "showsettings", fallback='Y')
+                self.multi_num = int(cf.get("settings", "multinum"))
             except (configparser.NoSectionError, configparser.NoOptionError, ValueError):
                 # 若配置损坏，重新生成
                 self._write_default_config()
@@ -54,7 +124,8 @@ class Config:
             'minramsize': str(self.min_ram_size),
             'colorimgquality': str(self.color_img_quality),
             're': self.re_pattern,
-            'showsettings': self.show_settings
+            'showsettings': self.show_settings,
+            "multinum":str(self.multi_num)
         }
         with open(self.CONFIG_FILE, 'w',encoding='utf-8') as f:
             cf.write(f)
@@ -69,9 +140,10 @@ class Config:
             'minramsize': str(self.DEFAULT_MIN_RAM_SIZE),
             'colorimgquality': str(self.DEFAULT_COLOR_IMG_QUALITY),
             're': self.DEFAULT_RE_PATTERN,
-            'showsettings': self.DEFAULT_SHOW_SETTINGS
+            'showsettings': self.DEFAULT_SHOW_SETTINGS,
+            "multinum": str(self.DEFAULT_MULTI_NUM)
         }
-        with open(self.CONFIG_FILE, 'w') as f:
+        with open(self.CONFIG_FILE, 'w',encoding='utf-8') as f:
             cf.write(f)
             self._write_config_comments(f)
 
@@ -85,6 +157,7 @@ class Config:
 # colorimgquality：彩色图片的最低压缩质量(上限99，10大约压缩到原来的1/5)
 # re：自动匹配文件夹名称的正则，若符合则选为生成的PDF名称
 # showsettings：打开软件时是否显示设置界面，Y/N
+# multinum: 并行运行，可选值为[1,cpu数量]
 """
         f.write(comments)
 
@@ -96,6 +169,17 @@ class ImageToPdfApp:
         self.root.resizable(0, 0)
         center_window(self.root, 500, 200)
 
+        self._init_para()
+        # 创建界面
+        if self.config.show_settings == 'Y':
+            self.show_settings_page()
+        else:
+            self.show_main_page()
+
+        self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
+        self.root.mainloop()
+
+    def _init_para(self):
         # 界面控件变量
         self.input_entry = None
         self.confirm_button = None
@@ -115,28 +199,27 @@ class ImageToPdfApp:
         self.whole_num_label = None
 
         # 状态变量
-        self.show_text = False          # 是否显示详情文本框
-        self.log_text = ''              # 累积的日志信息
-        self.warning_log = ''            # 警告信息
-        self.hang_flag = False           # 暂停标志
-        self.hang_time = 0                # 暂停累计时间（秒）
-        self.stop_flag = False            # 停止标志（窗口关闭时）
-        self.current_pic = ''             # 当前处理的图片名（用于错误日志）
-        self.pdf_doc = None                # 当前PDF文档对象
+        self.show_text = False  # 是否显示详情文本框
+        self.log_text = ''  # 累积的日志信息
+        self.warning_log = ''  # 警告信息
+        self.hang_flag = False  # 暂停标志
+        self.hang_time = 0  # 暂停累计时间（秒）
+        self.stop_flag = False  # 停止标志（窗口关闭时）
+        self.current_pic = ''  # 当前处理的图片名（用于错误日志）
+        self.pdf_doc = None  # 当前PDF文档对象
+        self.sub_current = None  # 当前子进度
+        self.sub_total = None  # 总子进度
+        self.stop_flag_multi = pValue('b', 0)  # 0: 运行, 1: 停
+        self.hang_flag_multi = pValue('b', 0)
+        self.processes = []
+        self.inqueue = None
+        self.outqueue = None
+        self.sub_results = []  # 临时储存子进程数据
 
         # 数据变量
-        self.valid_folders = []            # 格式：[(路径, PDF名), ...]
-        self.total_count = 0                # 总任务数
-        self.current_index = 0               # 当前进度索引
-
-        # 创建界面
-        if self.config.show_settings == 'Y':
-            self.show_settings_page()
-        else:
-            self.show_main_page()
-
-        self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
-        self.root.mainloop()
+        self.valid_folders = []  # 格式：[(路径, PDF名), ...]
+        self.total_count = 0  # 总任务数
+        self.current_index = 0  # 当前进度索引
 
     # ------------------------------ 界面构建 ------------------------------
     def show_settings_page(self):
@@ -144,6 +227,7 @@ class ImageToPdfApp:
         # 清空原有内容
         for widget in self.root.winfo_children():
             widget.destroy()
+        self._init_para()
 
         frame = Frame(self.root, height=200, width=500)
         frame.pack_propagate(0)
@@ -172,6 +256,11 @@ class ImageToPdfApp:
         self.color_quality_var = IntVar(value=self.config.color_img_quality)
         Spinbox(frame, from_=10, to=95, textvariable=self.color_quality_var, width=10).place(x=170, y=110)
 
+        # 多进程数
+        Label(frame, text='进程数(>1为多进程模式)').place(x=260, y=110)
+        self.multi_num_var=IntVar(value=self.config.multi_num)
+        Spinbox(frame, from_=1, to=cpu_count(), textvariable=self.multi_num_var, width=10).place(x=400, y=110)
+
         # 不再自动弹出设置界面
         self.no_auto_settings_var = IntVar(value=1 if self.config.show_settings == 'N' else 0)
         Checkbutton(frame, text='不再自动弹出设置界面', variable=self.no_auto_settings_var).place(x=10, y=150)
@@ -191,6 +280,7 @@ class ImageToPdfApp:
         self.config.min_ram_size = self.min_ram_kb.get() * 1024
         self.config.color_img_quality = self.color_quality_var.get()
         self.config.show_settings = 'N' if self.no_auto_settings_var.get() == 1 else 'Y'
+        self.config.multi_num = self.multi_num_var.get()
         self.config.save()
 
     def exit_settings(self):
@@ -200,6 +290,7 @@ class ImageToPdfApp:
             self.config.save_path != self.save_path_var.get() or
             self.config.min_ram_size != self.min_ram_kb.get() * 1024 or
             self.config.color_img_quality != self.color_quality_var.get() or
+            self.config.multi_num != self.multi_num_var.get() or
             ('N' if self.no_auto_settings_var.get() == 1 else 'Y') != self.config.show_settings):
             if MessageBox(0, "设置已被修改，是否保存？", "提示", MB_YESNO) == 6:
                 self.save_settings()
@@ -260,6 +351,7 @@ class ImageToPdfApp:
         """暂停/继续转换"""
         if self.confirm_button['state'] == DISABLED:  # 转换进行中
             self.hang_flag = not self.hang_flag
+            self.hang_flag_multi.value=[1,0][self.hang_flag_multi.value]
             self.hang_button['text'] = '继续' if self.hang_flag else '暂停'
 
     def open_save_dir(self):
@@ -286,15 +378,18 @@ class ImageToPdfApp:
 
     def on_closing(self):
         """窗口关闭事件处理"""
-        if self.confirm_button['state'] == DISABLED:  # 任务进行中
+        if not (self.confirm_button is None) and self.confirm_button['state'] == DISABLED:  # 任务进行中
             if not self.hang_flag:
                 self.hang_flag = True
+                self.hang_flag_multi.value=1
                 self.hang_button['text'] = '继续'
             if MessageBox(0, "任务进行中，是否退出？", "提示", MB_YESNO) == 6:
                 self.stop_flag = True
+                self.stop_flag_multi.value = 1
                 self.root.destroy()
             else:
                 self.hang_flag = False
+                self.hang_flag_multi.value = 0
                 self.hang_button['text'] = '暂停'
         else:
             self.root.destroy()
@@ -463,7 +558,7 @@ class ImageToPdfApp:
         self.pdf_doc = fitz.open()
         total_old_size = 0
         total_new_size = 0
-
+        self.log(f'由于进程数={self.config.multi_num}，将在子进程运行，可能没有日志输出')
         if len(path_list) > 1:
             # 系列模式：多个文件夹
             for idx, folder in enumerate(path_list):
@@ -472,9 +567,12 @@ class ImageToPdfApp:
                     continue
                 self.log(f"排序演示 {image_files[:max(len(image_files)//10, 15)]}……\n")
                 self.log('彩色页： ')
-                total_old_size, total_new_size, self.pdf_doc, pic_count = self._insert_images_to_pdf(
-                    folder, image_files, total_old_size, total_new_size, self.pdf_doc
-                )
+                if self.config.multi_num <= 1:
+                    total_old_size, total_new_size, self.pdf_doc, pic_count = self._insert_images_to_pdf(
+                        folder, image_files, total_old_size, total_new_size, self.pdf_doc)
+                else:
+                    total_old_size, total_new_size, self.pdf_doc, pic_count = self._insert_images_to_pdf_multi(
+                        folder, image_files, total_old_size, total_new_size, self.pdf_doc)
                 self.current_index += 1
                 self._update_total_progress(f"{pdf_name} [{idx+1}/{len(path_list)}]")
                 if pic_count == 0:
@@ -489,9 +587,13 @@ class ImageToPdfApp:
                 return 3
             self.log(f"排序演示 {image_files[:max(len(image_files)//10, 15)]}……\n")
             self.log('彩色页： ')
-            total_old_size, total_new_size, self.pdf_doc, pic_count = self._insert_images_to_pdf(
-                folder, image_files, total_old_size, total_new_size, self.pdf_doc
-            )
+            if self.config.multi_num<=1:
+                total_old_size, total_new_size, self.pdf_doc, pic_count = self._insert_images_to_pdf(
+                    folder, image_files, total_old_size, total_new_size, self.pdf_doc)
+            else:
+                total_old_size, total_new_size, self.pdf_doc, pic_count=self._insert_images_to_pdf_multi(
+                    folder, image_files, total_old_size, total_new_size, self.pdf_doc)
+
             if pic_count == 0:
                 return 3
             self._check_image_count(folder, pic_count, pdf_name)
@@ -503,7 +605,6 @@ class ImageToPdfApp:
         elapsed = int(time.time() - start_time) - self.hang_time
         self.log(f"历时{elapsed}秒\n\n")
         return 0
-
 
     def _insert_images_to_pdf(self, folder, image_list, old_size_sum, new_size_sum, pdf_doc):
         """
@@ -613,6 +714,86 @@ class ImageToPdfApp:
         self.log(f"排序后总文件数：{len(all_files)}\n")
         self.log(f"输出的总图片数：{processed_count}\n")
 
+    # ------------------------------ 多进程部分 ------------------------------
+    def _insert_images_to_pdf_multi(self, folder, image_list, old_size_sum, new_size_sum, pdf_doc):
+        self.sub_current=0
+        self.sub_total=len(image_list)
+        self.stop_flag_multi.value=0          # 子进程手动设置为开启状态
+        self.sub_results.clear()
+
+        self.inqueue=Queue()
+        for idx, img_name in enumerate(image_list):
+            self.inqueue.put(img_name)
+        self.outqueue=Queue()
+        # 创建并启动子进程
+        for imp in range(self.config.multi_num):
+            p = Process(
+                target=deal_image_multi,
+                args=(imp,self.inqueue, self.outqueue,self.stop_flag_multi, self.hang_flag_multi, folder, self.config.color_img_quality, self.config.min_ram_size)
+            )
+            p.daemon = True  # 主进程退出时子进程自动终止
+            self.processes.append(p)
+            p.start()
+
+        # 轮询直到进程全部停止
+        self._poll_output_queue()
+
+
+        if self.sub_current != self.sub_total:
+            for img_name in image_list:
+                temp_path = os.path.join('tempfiles', img_name[:img_name.rfind('.')] + '_resize.jpg')
+                # 删除临时文件
+                try:os.remove(temp_path)
+                except:pass
+            return old_size_sum, new_size_sum, pdf_doc, 0
+        else:
+            for res in self.sub_results:
+                img_name, old_size, new_size,iscolor,imp = res
+                old_size_sum+=old_size
+                new_size_sum+=new_size
+            for img_name in image_list:
+                temp_path = os.path.join('tempfiles', img_name[:img_name.rfind('.')] + '_resize.jpg')
+                # 插入到 PDF
+                img_doc = fitz.open(temp_path)
+                pdf_bytes = img_doc.convertToPDF()
+                temp_pdf = fitz.open("pdf", pdf_bytes)
+                pdf_doc.insertPDF(temp_pdf)
+                temp_pdf.close()
+                img_doc.close()
+
+                # 删除临时文件
+                try:os.remove(temp_path)
+                except:pass
+            return old_size_sum, new_size_sum, pdf_doc, self.sub_total
+
+
+    def _poll_output_queue(self):
+        """每隔100ms检查 out_queue 中是否有新结果，更新界面"""
+        # 如果所有进程停止，那么退出
+        alive=sum([1 for p in self.processes if p.is_alive()])
+        while alive:
+            try:
+                # 非阻塞获取所有可用结果（只计数）
+                if self.stop_flag_multi.value==0:
+                    result = self.outqueue.get_nowait()
+                    img_name, old_size, new_size,iscolor,imp=result
+                    print(result)
+                    # 如果有一个操作失败，那么所有操作全部撤销
+                    if new_size is None:
+                        self.stop_flag_multi.value=1
+                        continue
+                    self.sub_current+=1
+                    self._update_sub_progress(self.sub_total,self.sub_current,img_name)
+                    if iscolor:self.log(f"{img_name} ")
+                    self.sub_results.append(result)
+            except qEmpty:
+                pass
+            # 检查是否所有任务已完成
+            if self.sub_current >= self.sub_total:
+                # 可以在这里做清理（如等待子进程自然结束，但因为是daemon，退出主进程时会自动终止）
+                self.stop_flag_multi.value=1
+            alive = sum([1 for p in self.processes if p.is_alive()])
+
     # ------------------------------ 进度更新与日志 ------------------------------
     def reset_progress_bars(self):
         """重置进度条"""
@@ -678,6 +859,7 @@ class ImageToPdfApp:
         self.confirm_button['state'] = NORMAL
         self.settings_button['state'] = NORMAL
         self.hang_flag = False
+        self.hang_flag_multi.value=0
         self.hang_button['text'] = '暂停'
 
     def __del__(self):
