@@ -558,7 +558,7 @@ class ImageToPdfApp:
         self.pdf_doc = fitz.open()
         total_old_size = 0
         total_new_size = 0
-        self.log(f'由于进程数={self.config.multi_num}，将在子进程运行，可能没有日志输出')
+        self.log(f'由于进程数={self.config.multi_num}，将在子进程运行，可能没有日志输出\n')
         if len(path_list) > 1:
             # 系列模式：多个文件夹
             for idx, folder in enumerate(path_list):
@@ -777,7 +777,6 @@ class ImageToPdfApp:
                 if self.stop_flag_multi.value==0:
                     result = self.outqueue.get_nowait()
                     img_name, old_size, new_size,iscolor,imp=result
-                    print(result)
                     # 如果有一个操作失败，那么所有操作全部撤销
                     if new_size is None:
                         self.stop_flag_multi.value=1
