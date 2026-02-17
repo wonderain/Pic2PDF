@@ -1,0 +1,6 @@
+python_version >= "3.7"
+filetype==1.0.10
+fitz==0.0.1.dev2
+natsort==8.1.0
+Pillow==9.5.0
+pywin32==224

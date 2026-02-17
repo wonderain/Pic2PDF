@@ -7,7 +7,6 @@ from  win32api import GetSystemMetrics,MessageBox
 from win32con import SM_CXSCREEN,SM_CYSCREEN,MB_YESNO,MB_ICONASTERISK
 from multiprocessing import Pool,cpu_count,Queue,Process
 from multiprocessing import Value as pValue
-from functools import partial
 
 def center_window(window, width, height):
     """将窗口置于屏幕中央"""

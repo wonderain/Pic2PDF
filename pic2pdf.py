@@ -8,7 +8,7 @@ import re,time,os,traceback
 from queue import Empty as qEmpty
 
 # ------------------------------ 多进程相关 ------------------------------
-def deal_image_multi(imp,inqueue:Queue,outqueue:Queue,stop_flag:pValue,hang_flag:pValue,folder,color_img_quality,min_ram_size):
+def deal_image_multi(imp,inqueue:Queue,outqueue:Queue,stop_flag:pValue,hang_flag:pValue,folder,tempfs,color_img_quality,min_ram_size):
     '''
     子进程任务总线
     :param inqueue:             multiprocessing.Queue   输入队列
@@ -27,10 +27,10 @@ def deal_image_multi(imp,inqueue:Queue,outqueue:Queue,stop_flag:pValue,hang_flag
             img_name = inqueue.get_nowait()
         except qEmpty:
             return
-        res=_compress_image_multi(folder, img_name, color_img_quality, min_ram_size,outqueue,imp)
+        res=_compress_image_multi(folder,tempfs, img_name, color_img_quality, min_ram_size,outqueue,imp)
         outqueue.put(res)
 
-def _compress_image_multi(folder, img_name,color_img_quality,min_ram_size,outqueue,imp):
+def _compress_image_multi(folder,tempfs, img_name,color_img_quality,min_ram_size,outqueue,imp):
     """
     压缩单张图片，返回 (临时文件路径, 原大小, 新大小)
     如果失败，新大小为 None
@@ -38,7 +38,7 @@ def _compress_image_multi(folder, img_name,color_img_quality,min_ram_size,outque
     img_path = os.path.join(folder, img_name)
     img = Image.open(img_path)
     old_size = os.path.getsize(img_path)
-    temp_path = os.path.join('tempfiles', img_name[:img_name.rfind('.')] + '_resize.jpg')
+    temp_path = os.path.join(tempfs, img_name[:img_name.rfind('.')] + '_resize.jpg')
     iscolor=is_color_image(img)
     # 判断是否为彩色
     if iscolor:
@@ -81,7 +81,7 @@ class Config:
     DEFAULT_SAVE_PATH = 'pdf'
     DEFAULT_MIN_RAM_SIZE = 512 * 1024
     DEFAULT_COLOR_IMG_QUALITY = 90
-    DEFAULT_RE_PATTERN = r'\[\S+\] \S+'
+    DEFAULT_RE_PATTERN = r'\[.+\]\s*\S+'
     DEFAULT_SHOW_SETTINGS = 'Y'
     CONFIG_FILE = "config.ini"
     DEFAULT_MULTI_NUM = 1
@@ -168,7 +168,10 @@ class ImageToPdfApp:
         self.root = Tk(className='图片批量转PDF')
         self.root.resizable(0, 0)
         center_window(self.root, 500, 200)
-
+        self.tempfs='tempfiles'
+        # 创建临时文件夹
+        if not os.path.exists(self.tempfs):
+            os.mkdir(self.tempfs)
         self._init_para()
         # 创建界面
         if self.config.show_settings == 'Y':
@@ -393,6 +396,13 @@ class ImageToPdfApp:
                 self.hang_button['text'] = '暂停'
         else:
             self.root.destroy()
+        # 清空所有临时文件
+        for i in os.listdir(self.tempfs):
+            try:
+                os.remove(os.path.join(self.tempfs, i))
+            except:
+                pass
+
 
     # ------------------------------ 核心转换逻辑 ------------------------------
     def start_conversion(self):
@@ -657,13 +667,13 @@ class ImageToPdfApp:
         if is_color_image(img):
             self.log(f"{img_name} ")
             quality = self.config.color_img_quality
-            temp_path = os.path.join('tempfiles', img_name[:img_name.rfind('.')] + '_resize.jpg')
+            temp_path = os.path.join(self.tempfs, img_name[:img_name.rfind('.')] + '_resize.jpg')
             new_size = self._resave_image(img, temp_path, quality)
         else:
             # 灰度图：尝试逐步降低质量直到满足大小
             quality = 90
             step = 5
-            temp_path = os.path.join('tempfiles', img_name[:img_name.rfind('.')] + '_resize.jpg')
+            temp_path = os.path.join(self.tempfs, img_name[:img_name.rfind('.')] + '_resize.jpg')
             new_size = old_size
             while new_size > self.config.min_ram_size and quality > 30:
                 new_size = self._resave_image(img, temp_path, quality)
@@ -729,7 +739,7 @@ class ImageToPdfApp:
         for imp in range(self.config.multi_num):
             p = Process(
                 target=deal_image_multi,
-                args=(imp,self.inqueue, self.outqueue,self.stop_flag_multi, self.hang_flag_multi, folder, self.config.color_img_quality, self.config.min_ram_size)
+                args=(imp,self.inqueue, self.outqueue,self.stop_flag_multi, self.hang_flag_multi, folder,self.tempfs, self.config.color_img_quality, self.config.min_ram_size)
             )
             p.daemon = True  # 主进程退出时子进程自动终止
             self.processes.append(p)
@@ -741,7 +751,7 @@ class ImageToPdfApp:
 
         if self.sub_current != self.sub_total:
             for img_name in image_list:
-                temp_path = os.path.join('tempfiles', img_name[:img_name.rfind('.')] + '_resize.jpg')
+                temp_path = os.path.join(self.tempfs, img_name[:img_name.rfind('.')] + '_resize.jpg')
                 # 删除临时文件
                 try:os.remove(temp_path)
                 except:pass
@@ -752,7 +762,7 @@ class ImageToPdfApp:
                 old_size_sum+=old_size
                 new_size_sum+=new_size
             for img_name in image_list:
-                temp_path = os.path.join('tempfiles', img_name[:img_name.rfind('.')] + '_resize.jpg')
+                temp_path = os.path.join(self.tempfs, img_name[:img_name.rfind('.')] + '_resize.jpg')
                 # 插入到 PDF
                 img_doc = fitz.open(temp_path)
                 pdf_bytes = img_doc.convertToPDF()
@@ -868,9 +878,7 @@ class ImageToPdfApp:
         except:pass
 
 
+
 # ------------------------------ 程序入口 ------------------------------
 if __name__ == '__main__':
-    # 创建临时文件夹
-    if not os.path.exists('tempfiles'):
-        os.mkdir('tempfiles')
     app = ImageToPdfApp()
